@@ -1,0 +1,73 @@
+name: Build ROMarr 1.31.1 iPhone IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-sideload-ipa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: Build unsigned ARM64 iPhone/iPad IPA
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out ROMarr 1.31.1 source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: BlizzHacker/romarr
+          ref: 595bd7e64705a21dc489025c03959b5e0a42ed92
+          persist-credentials: false
+
+      - name: Generate native Apple project
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          xcodebuild -version
+          scripts/apple/generate.sh
+
+      - name: Compile for physical iPhone and iPad
+        run: |
+          set -euo pipefail
+          xcodebuild -project desktop/apple/ROMarr.xcodeproj \
+            -scheme ROMarr-iOS -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/romarr-ios-derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION=1.31.1 CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            build
+
+      - name: Verify and package unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/romarr-ios-derived/Build/Products/Release-iphoneos/ROMarr.app"
+          test -d "$app"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")" = "1.31.1"
+          executable="$(plutil -extract CFBundleExecutable raw -o - "$app/Info.plist")"
+          xcrun lipo -verify_arch arm64 "$app/$executable"
+          xcrun vtool -show-build "$app/$executable"
+          test -d "$app/Frameworks/Python.framework"
+          stage="$RUNNER_TEMP/ipa-staging"
+          out="$RUNNER_TEMP/ipa-output"
+          mkdir -p "$stage/Payload" "$out"
+          ditto "$app" "$stage/Payload/ROMarr.app"
+          ditto -c -k --keepParent "$stage/Payload" "$out/ROMarr-1.31.1-ios-unsigned.ipa"
+          unzip -tq "$out/ROMarr-1.31.1-ios-unsigned.ipa"
+          (
+            cd "$out"
+            shasum -a 256 ROMarr-1.31.1-ios-unsigned.ipa > SHA256SUMS.txt
+            printf 'source_revision=595bd7e64705a21dc489025c03959b5e0a42ed92\nversion=1.31.1\nplatform=iphoneos-arm64\nsigned=false\n' > BUILD-PROOF.txt
+            xcodebuild -version >> BUILD-PROOF.txt
+          )
+
+      - name: Upload IPA and build proof
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ROMarr-1.31.1-ios-unsigned
+          path: ${{ runner.temp }}/ipa-output/
+          if-no-files-found: error
+          retention-days: 14
