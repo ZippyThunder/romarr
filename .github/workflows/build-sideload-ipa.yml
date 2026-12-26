@@ -28,6 +28,36 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD
           xcodebuild -version
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('desktop/apple/Sources/Bridge/PythonBridge.m')
+          s = p.read_text()
+          assert 'static PyThreadState * _Nullable sSavedThreadState = NULL;' in s
+          s = s.replace('static PyThreadState * _Nullable sSavedThreadState = NULL;',
+                        'static PyThreadState * _Nullable sSavedThreadState = NULL;\nstatic NSError * _Nullable sStartupError = nil;')
+          needle = '            return sRunningURL;\n        }'
+          assert needle in s
+          s = s.replace(needle, needle + '\n        if (sStartupError != nil) {\n            if (error) *error = sStartupError;\n            return nil;\n        }', 1)
+          needle = 'NSArray<NSString *> *homeCandidates = @[\n            pythonFramework,'
+          assert needle in s
+          s = s.replace(needle, 'NSArray<NSString *> *homeCandidates = @[\n            [bundlePath stringByAppendingPathComponent:@"python"],\n            pythonFramework,', 1)
+          # Retain the initial failure rather than re-entering initialization after it.
+          start = s.index('        PyStatus status;')
+          end = s.index('+ (nullable NSString *)fetchPythonError')
+          block = s[start:end]
+          assert block.count('            return nil;') == 5
+          parts = block.split('            return nil;')
+          fixed = parts[0]
+          for i, part in enumerate(parts[1:]):
+              if i >= 2:
+                  fixed += '            sSavedThreadState = PyEval_SaveThread();\n'
+              fixed += ('            sStartupError = (error && *error) ? *error : '
+                        '[NSError errorWithDomain:@"org.romarr.python" code:6 '
+                        'userInfo:@{NSLocalizedDescriptionKey: @"Standalone startup failed. Close and reopen the app."}];\n'
+                        '            return nil;') + part
+          s = s[:start] + fixed + s[end:]
+          p.write_text(s)
+          PY
           scripts/apple/generate.sh
 
       - name: Compile for physical iPhone and iPad
@@ -51,15 +81,51 @@ jobs:
           xcrun lipo "$app/$executable" -verify_arch arm64
           xcrun vtool -show-build "$app/$executable"
           test -d "$app/Frameworks/Python.framework"
+          python3 - "$app" <<'PY'
+          from pathlib import Path
+          import plistlib, re, shutil, subprocess, sys
+          app = Path(sys.argv[1])
+          source = Path('desktop/apple/Generated/Vendor/iOS/Python.xcframework/ios-arm64/lib/python3.13')
+          assert (source / 'encodings/__init__.py').is_file(), f'Missing Python stdlib: {source}'
+          target = app / 'python/lib/python3.13'
+          target.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo', '*.a', '*.o', 'config-*'))
+          dynload = target / 'lib-dynload'
+          extensions = sorted(dynload.rglob('*.so'))
+          assert extensions, 'Python standard-library extension modules missing'
+          for so in extensions:
+              module = '.'.join((*so.relative_to(dynload).parts[:-1], so.name.split('.')[0]))
+              framework = app / 'Frameworks' / (module + '.framework')
+              framework.mkdir(parents=True, exist_ok=True)
+              binary = framework / module
+              subprocess.run(['xcrun', 'lipo', str(so), '-verify_arch', 'arm64'], check=True)
+              shutil.move(str(so), str(binary))
+              binary.chmod(0o755)
+              marker = so.with_suffix('.fwork')
+              marker.write_text(binary.relative_to(app).as_posix() + '\n')
+              (framework / (module + '.origin')).write_text(marker.relative_to(app).as_posix() + '\n')
+              identifier = 'org.romarr.app.python.' + re.sub(r'[^A-Za-z0-9.-]', '-', module)
+              metadata = dict(CFBundleIdentifier=identifier, CFBundleExecutable=module,
+                              CFBundleName=module, CFBundlePackageType='FMWK',
+                              CFBundleInfoDictionaryVersion='6.0', CFBundleVersion='1',
+                              CFBundleShortVersionString='1.0', CFBundleSupportedPlatforms=['iPhoneOS'],
+                              MinimumOSVersion='17.0')
+              (framework / 'Info.plist').write_bytes(plistlib.dumps(metadata))
+          assert (target / 'encodings/__init__.py').is_file()
+          assert not list(target.rglob('*.so')), 'Unpackaged native extensions remain'
+          for module in ('_socket', '_ssl', '_sqlite3'):
+              assert (app / 'Frameworks' / (module + '.framework') / module).is_file(), f'Missing {module}'
+          print(f'Packaged {len(extensions)} iOS Python native modules and {len(list(target.rglob("*.py")))} Python standard-library sources')
+          PY
           stage="$RUNNER_TEMP/ipa-staging"
           out="$RUNNER_TEMP/ipa-output"
           mkdir -p "$stage/Payload" "$out"
           ditto "$app" "$stage/Payload/ROMarr.app"
-          ditto -c -k --keepParent "$stage/Payload" "$out/ROMarr-1.31.1-ios-unsigned.ipa"
-          unzip -tq "$out/ROMarr-1.31.1-ios-unsigned.ipa"
+          ditto -c -k --keepParent "$stage/Payload" "$out/ROMarr-1.31.1-ios-standalone-fix.ipa"
+          unzip -tq "$out/ROMarr-1.31.1-ios-standalone-fix.ipa"
           (
             cd "$out"
-            shasum -a 256 ROMarr-1.31.1-ios-unsigned.ipa > SHA256SUMS.txt
+            shasum -a 256 ROMarr-1.31.1-ios-standalone-fix.ipa > SHA256SUMS.txt
             printf 'source_revision=595bd7e64705a21dc489025c03959b5e0a42ed92\nversion=1.31.1\nplatform=iphoneos-arm64\nsigned=false\n' > BUILD-PROOF.txt
             xcodebuild -version >> BUILD-PROOF.txt
           )
@@ -67,7 +133,7 @@ jobs:
       - name: Upload IPA and build proof
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ROMarr-1.31.1-ios-unsigned
+          name: ROMarr-1.31.1-ios-standalone-fix
           path: ${{ runner.temp }}/ipa-output/
           if-no-files-found: error
           retention-days: 14
