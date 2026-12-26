@@ -13,7 +13,7 @@ permissions:
 jobs:
   ipa:
     name: Build unsigned ARM64 iPhone/iPad IPA
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Check out ROMarr 1.31.1 source
