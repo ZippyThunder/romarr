@@ -59,6 +59,10 @@ jobs:
           p.write_text(s)
           PY
           scripts/apple/generate.sh
+          xc="desktop/apple/Generated/Vendor/iOS/Python.xcframework"
+          test -f "$xc/lib/python3.13/encodings/__init__.py"
+          test -d "$xc/ios-arm64/lib-arm64/python3.13/lib-dynload"
+          find "$xc/ios-arm64/lib-arm64/python3.13/lib-dynload" -maxdepth 1 -name '*.so' | head -n 10
 
       - name: Compile for physical iPhone and iPad
         run: |
@@ -85,11 +89,15 @@ jobs:
           from pathlib import Path
           import plistlib, re, shutil, subprocess, sys
           app = Path(sys.argv[1])
-          source = Path('desktop/apple/Generated/Vendor/iOS/Python.xcframework/ios-arm64/lib/python3.13')
+          vendor = Path('desktop/apple/Generated/Vendor/iOS/Python.xcframework')
+          source = vendor / 'lib/python3.13'
+          arch = vendor / 'ios-arm64/lib-arm64/python3.13'
+          assert (arch / 'lib-dynload').is_dir(), f'Missing device extension modules: {arch}'
           assert (source / 'encodings/__init__.py').is_file(), f'Missing Python stdlib: {source}'
           target = app / 'python/lib/python3.13'
           target.parent.mkdir(parents=True, exist_ok=True)
           shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo', '*.a', '*.o', 'config-*'))
+          shutil.copytree(arch, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.pyo', '*.a', '*.o', 'config-*'))
           dynload = target / 'lib-dynload'
           extensions = sorted(dynload.rglob('*.so'))
           assert extensions, 'Python standard-library extension modules missing'
